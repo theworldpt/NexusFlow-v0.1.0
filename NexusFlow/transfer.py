@@ -13,7 +13,8 @@ import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, unquote
+from email.message import Message
 
 HOST = "files.nexus-cdn.com"
 BLOCK = 4 * 1024 * 1024
@@ -81,6 +82,65 @@ def request(c, target, start, end, size=None, tag=None):
     return r, total
 
 
+
+def archive_name(path, disposition, sample):
+    """Use a safe basename only. Opaque CDN IDs get a stable local name."""
+    name = ""
+    if disposition:
+        try:
+            match = re.search(r"(?:^|;)\s*filename\*\s*=\s*([^;]+)", disposition, re.I)
+            if match:
+                charset, _, raw = match.group(1).strip(' "').split("'", 2)
+                name = unquote(raw, encoding=charset or "utf-8")
+            if not name:
+                msg = Message()
+                msg["Content-Disposition"] = disposition
+                name = msg.get_filename() or ""
+        except (ValueError, LookupError, UnicodeError):
+            name = ""
+    ext = next((suffix for magic, suffix in (
+        (b"PK\x03\x04", ".zip"), (b"PK\x05\x06", ".zip"),
+        (b"7z\xbc\xaf\x27\x1c", ".7z"), (b"Rar!\x1a\x07", ".rar"),
+        (b"\x1f\x8b", ".gz")) if sample.startswith(magic)), "")
+    if not name:
+        candidate = unquote(path.rsplit("/", 1)[-1])
+        if "." in candidate:
+            name = candidate
+    name = re.split(r"[/\\]", name)[-1]
+    name = re.sub(r'[\x00-\x1f<>:"|?*\u202a-\u202e\u2066-\u2069]', "_", name).strip(". ")
+    if not name:
+        name = "Nexus-" + hashlib.sha256(path.encode()).hexdigest()[:12]
+    if re.match(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9]) *(?:\.|$)", name, re.I):
+        name = "_" + name
+    suffix = Path(name).suffix.lower()
+    if suffix not in {".zip", ".7z", ".rar", ".gz", ".bz2", ".xz", ".tar", ".zst",
+                       ".001", ".omod", ".fomod", ".pak", ".bin"}:
+        name += ext or ".bin"
+    return Path(name).stem[:120].rstrip(". ") + Path(name).suffix
+
+
+def destination(folder, name, identity):
+    # A refreshed signature or a new display name must not lose a checkpoint.
+    for state in folder.glob("*.progress.json"):
+        try:
+            if state.is_symlink() or state.stat().st_size > 8388608:
+                continue
+            item = json.loads(state.read_text("utf8"))
+            base = state.name.removesuffix(".progress.json")
+            if (isinstance(item, dict) and item.get("id") == identity
+                    and base and Path(base).suffix.lower() == Path(name).suffix.lower()
+                    and not (folder / base).exists()):
+                return folder / base
+        except (OSError, ValueError):
+            continue
+    for n in range(10000):
+        candidate = folder / (name if not n else f"{Path(name).stem} ({n}){Path(name).suffix}")
+        if not any(os.path.lexists(str(candidate) + suffix)
+                   for suffix in ("", ".part", ".progress.json", ".lock")):
+            return candidate
+    raise DownloadError("同名文件过多，请更换目录")
+
+
 def probe(ip, ctx, target):
     c = Connection(ip, ctx)
     try:
@@ -91,7 +151,8 @@ def probe(ip, ctx, target):
             raise OSError("short probe")
         tag = r.getheader("ETag", "")
         tag = tag if tag.startswith('"') and tag.endswith('"') else None
-        return time.monotonic() - start, ip, size, hashlib.sha256(sample).hexdigest(), tag
+        name = archive_name(target.split("?", 1)[0], r.getheader("Content-Disposition", ""), sample)
+        return time.monotonic() - start, ip, size, hashlib.sha256(sample).hexdigest(), tag, name
     except (OSError, http.client.HTTPException):
         return None
     finally:
@@ -112,11 +173,28 @@ class Limiter:
         return stop.wait(delay)
 
 
-def download(link, output, workers, extra, stop, report, rate=1450000):
+def download(link, output, workers, extra, stop, report, rate=1450000, on_path=None):
     path, target = validate(link)
     if not 1 <= workers <= 136 or not 100000 <= rate <= 1500000:
         raise DownloadError("连接数或速度设置超出范围")
+    report("正在测试 CDN 节点…", 0, 0)
+    ctx = ssl.create_default_context()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = sorted(filter(None, pool.map(
+            lambda ip: probe(ip, ctx, target), nodes(extra))))
+    if not results:
+        raise DownloadError("没有可用的直连节点，请检查网络")
+    _, _, size, sample, tag, name = results[0]
+    hosts = [row[1] for row in results if row[2:5] == results[0][2:5]]
+    identity = hashlib.sha256(json.dumps(
+        [path, size, sample, tag, BLOCK]).encode()).hexdigest()
+    if stop.is_set():
+        return False
     dest = Path(output).absolute()
+    if dest.is_dir():
+        dest = destination(dest, name, identity)
+    if on_path:
+        on_path(dest)
     part = dest.with_name(dest.name + ".part")
     state = dest.with_name(dest.name + ".progress.json")
     guard = dest.with_name(dest.name + ".lock")
@@ -127,21 +205,10 @@ def download(link, output, workers, extra, stop, report, rate=1450000):
     except FileExistsError:
         raise DownloadError("任务已锁定，请检查其他窗口或参考 README") from None
     try:
-        report("正在测试 CDN 节点…", 0, 0)
-        ctx = ssl.create_default_context()
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            results = sorted(filter(None, pool.map(
-                lambda ip: probe(ip, ctx, target), nodes(extra))))
-        if not results:
-            raise DownloadError("没有可用的直连节点，请检查网络")
-        _, _, size, sample, tag = results[0]
-        hosts = [row[1] for row in results if row[2:] == results[0][2:]]
-        identity = hashlib.sha256(json.dumps(
-            [path, size, sample, tag, BLOCK]).encode()).hexdigest()
         count = (size + BLOCK - 1) // BLOCK
         done = set()
         if state.exists() or part.exists():
-            if not state.is_file() or not part.is_file() or part.stat().st_size != size:
+            if part.is_symlink() or state.is_symlink() or not state.is_file() or not part.is_file() or part.stat().st_size != size:
                 raise DownloadError("断点文件不完整，请另选文件名")
             data = json.loads(state.read_text("utf8"))
             if data["id"] != identity or any(type(i) is not int or not 0 <= i < count

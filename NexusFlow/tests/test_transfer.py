@@ -111,3 +111,45 @@ class Tests(unittest.TestCase):
                      "https://files.nexus-cdn.com@example.org/a?b", "https://files.nexus-cdn.com/a"]:
             with self.assertRaises(t.DownloadError):
                 t.validate(link)
+
+    def test_multiple_mods(self):
+        folder = self.dest.parent
+        names = []
+        for path, payload in [("first", b"7z\xbc\xaf\x27\x1c" + b"a"*50123),
+                              ("second", b"Rar!\x1a\x07" + b"b"*98213)]:
+            with patch.object(Fake, "data", payload):
+                self.assertTrue(t.download("https://files.nexus-cdn.com/"+path+"?test=demo",
+                                           folder, 4, "", self.stop, lambda *a: None,
+                                           on_path=names.append))
+                self.assertEqual(names[-1].read_bytes(), payload)
+        self.assertEqual([p.suffix for p in names], [".7z", ".rar"])
+
+    def test_name(self):
+        header = "attachment; filename=old.zip; filename*=UTF-8''%E6%A8%A1%E7%BB%84.7z"
+        self.assertEqual(t.archive_name("/a", header, b""), "模组.7z")
+        self.assertEqual(t.archive_name("/a", 'attachment; filename="../../CON.rar"', b""), "_CON.rar")
+        self.assertEqual(t.archive_name("/a", 'attachment; filename="evil.cmd"', b""), "evil.cmd.bin")
+        self.assertEqual(t.archive_name("/Mod%20A.zip", "", b""), "Mod A.zip")
+
+    def test_same_name(self):
+        self.dest.write_bytes(b"keep")
+        self.url = "https://files.nexus-cdn.com/test.bin?test=demo"
+        self.dest = self.dest.parent
+        self.assertTrue(self.fetch())
+        self.assertEqual((self.dest/"test.bin").read_bytes(), b"keep")
+        self.assertEqual((self.dest/"test (1).bin").read_bytes(), Fake.data)
+
+    def test_independent_resume(self):
+        folder = self.dest.parent
+        self.dest = folder
+        for path in ("A.7z", "B.7z"):
+            self.stop.clear()
+            self.url = "https://files.nexus-cdn.com/" + path + "?test=demo"
+            self.assertFalse(self.fetch(1, lambda _, n, s: self.stop.set() if n else None))
+        self.stop.clear()
+        self.url = "https://files.nexus-cdn.com/A.7z?test=fresh"
+        Fake.calls.clear()
+        self.assertTrue(self.fetch())
+        self.assertNotIn((0, 16383), Fake.calls)
+        self.assertTrue((folder/"B.7z.part").exists())
+        self.assertEqual((folder/"A.7z").read_bytes(), Fake.data)
